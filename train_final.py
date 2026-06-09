@@ -1,0 +1,173 @@
+import os
+import torch
+import torch.nn as nn
+
+class MiniCRNN(nn.Module):
+    def __init__(self):
+        super(MiniCRNN, self).__init__()
+        self.conv = nn.Sequential(
+            nn.Conv2d(1, 16, 3, padding=1),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(16, 32, 3, padding=1),
+            nn.ReLU(),
+            nn.MaxPool2d(2),
+            nn.Conv2d(32, 64, 3, padding=1),
+            nn.ReLU(),
+            nn.MaxPool2d((2, 2), (1, 2)),
+        )
+        self.lstm = nn.LSTM(64*8, 64, bidirectional=True, batch_first=True)
+        self.fc = nn.Linear(128, 63)
+    
+    def forward(self, x):
+        x = self.conv(x)
+        b, c, h, w = x.size()
+        x = x.view(b, c*h, w).permute(0, 2, 1)
+        x, _ = self.lstm(x)
+        x = self.fc(x)
+        return x.permute(1, 0, 2)
+
+def generate_data(output_dir, num_samples, chars):
+    from PIL import Image, ImageDraw, ImageFont
+    import random
+    os.makedirs(output_dir, exist_ok=True)
+    
+    font = ImageFont.load_default()
+    
+    for i in range(num_samples):
+        length = random.randint(3, 5)
+        text = ''.join(random.choices(chars, k=length))
+        img = Image.new('L', (100, 32), 255)
+        draw = ImageDraw.Draw(img)
+        draw.text((5, 8), text, font=font, fill=0)
+        img.save(f'{output_dir}/{text}_{i}.png')
+
+def main():
+    chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
+    
+    print("="*60)
+    print("基于深度学习的文字识别系统 - 训练")
+    print("="*60)
+    
+    print("\n【阶段1】清理旧数据并生成新数据集")
+    print("-"*60)
+    import shutil
+    if os.path.exists('data'):
+        shutil.rmtree('data')
+    
+    train_size, test_size = 200, 50
+    generate_data('data/train', train_size, chars)
+    generate_data('data/test', test_size, chars)
+    print(f"训练集: {train_size} | 测试集: {test_size}")
+    
+    print("\n【阶段2】数据加载")
+    print("-"*60)
+    from torchvision import transforms
+    from PIL import Image
+    
+    transform = transforms.Compose([
+        transforms.Resize((32, 100)),
+        transforms.ToTensor(),
+    ])
+    
+    train_data = []
+    for f in os.listdir('data/train'):
+        if f.endswith('.png'):
+            img = Image.open(f'data/train/{f}').convert('L')
+            train_data.append((transform(img), f.split('_')[0]))
+    
+    test_data = []
+    for f in os.listdir('data/test'):
+        if f.endswith('.png'):
+            img = Image.open(f'data/test/{f}').convert('L')
+            test_data.append((transform(img), f.split('_')[0]))
+    
+    print(f"训练数据: {len(train_data)} | 测试数据: {len(test_data)}")
+    
+    print("\n【阶段3】模型初始化")
+    print("-"*60)
+    model = MiniCRNN()
+    criterion = nn.CTCLoss(blank=0, reduction='mean')
+    optimizer = torch.optim.Adam(model.parameters(), lr=0.01)
+    print(f"模型参数: {sum(p.numel() for p in model.parameters()):,}")
+    
+    print("\n【阶段4】训练开始")
+    print("-"*60)
+    
+    for epoch in range(20):
+        model.train()
+        total_loss = 0
+        correct_train = 0
+        total_train = 0
+        
+        for img, label in train_data:
+            img = img.unsqueeze(0)
+            optimizer.zero_grad()
+            
+            output = model(img)
+            
+            input_len = torch.tensor([output.size(0)], dtype=torch.long)
+            label_idx = torch.tensor([chars.find(c)+1 for c in label], dtype=torch.long)
+            target_len = torch.tensor([len(label)], dtype=torch.long)
+            
+            loss = criterion(output, label_idx, input_len, target_len)
+            loss.backward()
+            optimizer.step()
+            
+            total_loss += loss.item()
+            
+            output = output.permute(1, 0, 2)
+            pred = torch.argmax(output, dim=2)[0]
+            text = ''
+            prev = -1
+            for c in pred:
+                c = c.item()
+                if c != prev and c != 0 and c <= len(chars):
+                    text += chars[c-1]
+                prev = c
+            total_train += 1
+            if text == label:
+                correct_train += 1
+        
+        avg_loss = total_loss / len(train_data)
+        train_acc = correct_train / total_train * 100
+        print(f"Epoch {epoch+1}/20 | 损失: {avg_loss:.4f} | 训练准确率: {train_acc:.2f}%")
+    
+    print("\n【阶段5】测试评估")
+    print("-"*60)
+    model.eval()
+    
+    correct = 0
+    total = 0
+    
+    with torch.no_grad():
+        for img, label in test_data:
+            img = img.unsqueeze(0)
+            output = model(img)
+            
+            output = output.permute(1, 0, 2)
+            pred = torch.argmax(output, dim=2)[0]
+            
+            text = ''
+            prev = -1
+            for c in pred:
+                c = c.item()
+                if c != prev and c != 0 and c <= len(chars):
+                    text += chars[c-1]
+                prev = c
+            
+            result = '✓' if text == label else '✗'
+            print(f"标签: {label:6s} | 预测: {text:6s} {result}")
+            total += 1
+            if text == label:
+                correct += 1
+    
+    acc = correct / total * 100
+    print(f"\n测试准确率: {acc:.2f}% ({correct}/{total})")
+    print("="*60)
+    print("训练完成!")
+    print("="*60)
+
+if __name__ == '__main__':
+    os.makedirs('models', exist_ok=True)
+    main()
